@@ -648,9 +648,9 @@ const PROVIDER_META = {
   gemini: {
     name: "Google Gemini",
     short: "Gemini",
-    defaultModel: "gemini-2.5-flash",
+    defaultModel: "gemini-3.5-flash-lite",
     defaultBase: "https://generativelanguage.googleapis.com",
-    presets: ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"]
+    presets: ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-2.5-pro"]
   }
 };
 
@@ -677,7 +677,7 @@ const DEFAULT_SECRETS = {
   providers: {
     qwen: { apiKey: "", model: "qwen-plus", baseUrl: "" },
     chatgpt: { apiKey: "", model: "gpt-4o-mini", baseUrl: "" },
-    gemini: { apiKey: "", model: "gemini-2.5-flash", baseUrl: "" }
+    gemini: { apiKey: "", model: "gemini-3.5-flash-lite", baseUrl: "" }
   },
   gistToken: "",
   gistId: "",
@@ -749,6 +749,12 @@ function loadSecrets() {
     for (const k of ["qwen", "chatgpt", "gemini"]) {
       if (parsed.providers && parsed.providers[k]) {
         res.providers[k] = { ...res.providers[k], ...parsed.providers[k] };
+      }
+    }
+    if (res.providers.gemini.model) {
+      res.providers.gemini.model = res.providers.gemini.model.replace(/^models\//i, "");
+      if (res.providers.gemini.model === "gemini-2.5-flash") {
+        res.providers.gemini.model = "gemini-3.5-flash-lite";
       }
     }
     res.gistToken = parsed.gistToken || "";
@@ -894,7 +900,8 @@ async function callAiProvider(providerKey, cfg, promptText) {
   }
 
   if (providerKey === "gemini") {
-    const url = `${baseUrl}/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const cleanModel = model.replace(/^models\//i, "");
+    const url = `${baseUrl}/v1beta/models/${encodeURIComponent(cleanModel)}:generateContent?key=${encodeURIComponent(apiKey)}`;
     const resp = await fetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1056,9 +1063,12 @@ function renderAiModal() {
       </div>
     </div>
     <div class="form-group">
-      <label class="form-label">模型名称</label>
+      <label class="form-label" style="display:flex;justify-content:space-between;align-items:center;">
+        <span>模型名称${modalAiProvider === "gemini" ? "（支持直接填 gemini-3.5-flash-lite）" : ""}</span>
+        <button type="button" style="padding:2px 8px;font-size:12px;" onclick="fetchAvailableModels()">🔍 查询该 Key 可用模型</button>
+      </label>
       <input type="text" class="form-input" id="inpAiModel" value="${escapeHtml(cfg.model || meta.defaultModel)}" placeholder="${meta.defaultModel}">
-      <div class="chip-row">
+      <div class="chip-row" id="aiModelChips">
         ${meta.presets.map(m => `<span class="chip" onclick="document.getElementById('inpAiModel').value='${m}'">${m}</span>`).join("")}
       </div>
     </div>
@@ -1073,11 +1083,56 @@ function renderAiModal() {
 function captureAiModalInputs() {
   const keyEl = document.getElementById("inpAiKey");
   if (!keyEl) return;
+  let rawModel = document.getElementById("inpAiModel").value.trim() || PROVIDER_META[modalAiProvider].defaultModel;
+  if (modalAiProvider === "gemini") {
+    rawModel = rawModel.replace(/^models\//i, "");
+  }
   secrets.providers[modalAiProvider] = {
     apiKey: keyEl.value.trim(),
-    model: document.getElementById("inpAiModel").value.trim() || PROVIDER_META[modalAiProvider].defaultModel,
+    model: rawModel,
     baseUrl: document.getElementById("inpAiBase").value.trim()
   };
+}
+
+async function fetchAvailableModels() {
+  captureAiModalInputs();
+  const cfg = secrets.providers[modalAiProvider];
+  const resEl = document.getElementById("aiTestResult");
+  const chipsEl = document.getElementById("aiModelChips");
+  if (!cfg.apiKey) {
+    resEl.style.color = "var(--danger)";
+    resEl.textContent = "❌ 请先在上方输入 API Key 再查询可用模型";
+    return;
+  }
+  resEl.style.color = "var(--purple)";
+  resEl.textContent = "⏳ 正在查询该 API Key 可用的模型列表...";
+  try {
+    const baseUrl = (cfg.baseUrl || PROVIDER_META[modalAiProvider].defaultBase).trim().replace(/\/+$/, "");
+    let models = [];
+    if (modalAiProvider === "gemini") {
+      const resp = await fetch(`${baseUrl}/v1beta/models?key=${encodeURIComponent(cfg.apiKey)}`);
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data.error?.message || `HTTP ${resp.status}`);
+      models = (data.models || [])
+        .filter(m => (m.supportedGenerationMethods || []).includes("generateContent"))
+        .map(m => (m.name || "").replace(/^models\//i, ""))
+        .filter(n => n.startsWith("gemini"));
+    } else {
+      const resp = await fetch(`${baseUrl}/models`, {
+        headers: { "Authorization": `Bearer ${cfg.apiKey}` }
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data.error?.message || `HTTP ${resp.status}`);
+      models = (data.data || []).map(m => m.id).filter(Boolean).slice(0, 20);
+    }
+    if (!models.length) throw new Error("未查询到可用对话模型");
+    chipsEl.innerHTML = models.map(m => `<span class="chip" onclick="document.getElementById('inpAiModel').value='${escapeHtml(m)}'">${escapeHtml(m)}</span>`).join("");
+    resEl.style.color = "var(--success)";
+    resEl.textContent = `✅ 查询到 ${models.length} 个可用模型，点击上方胶囊即可填入`;
+  } catch (e) {
+    resEl.style.color = "var(--danger)";
+    resEl.textContent = `❌ 查询失败：${e.message}`;
+  }
 }
 
 function switchModalAiProvider(k) {
