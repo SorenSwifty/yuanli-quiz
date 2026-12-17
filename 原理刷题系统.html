@@ -609,6 +609,12 @@
       <label class="form-label">2. 私有 Gist ID（可选，留空将自动查找或新建）</label>
       <input type="text" class="form-input" id="inpGistId" placeholder="自动识别 yuanli_quiz_sync_v1.json">
     </div>
+    <div class="form-group">
+      <label class="toggle-label" style="width:100%;justify-content:flex-start;padding:8px 12px;">
+        <input type="checkbox" id="chkAutoSync" onchange="toggleAutoSync(this.checked)">
+        <span>开启后台自动同步（合并节流防限流；关闭后仅在点击下方按钮时手动同步）</span>
+      </label>
+    </div>
     <div id="syncStatusDetail" style="font-size:13px;padding:10px 12px;border-radius:8px;background:var(--bg);margin-bottom:14px;"></div>
     <div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;">
       <button class="soft-danger" onclick="disconnectGist()">断开连接</button>
@@ -681,8 +687,16 @@ const DEFAULT_SECRETS = {
   },
   gistToken: "",
   gistId: "",
-  lastSyncedAt: 0
+  gistEtag: "",
+  autoSync: true,
+  lastSyncedAt: 0,
+  rateLimitUntil: 0,
+  rateLimitRemaining: null
 };
+
+const PUSH_DEBOUNCE_MS = 12000;
+const MIN_PUSH_INTERVAL_MS = 35000;
+const PULL_VISIBILITY_INTERVAL_MS = 60000;
 
 let state = loadState();
 let secrets = loadSecrets();
@@ -692,10 +706,14 @@ let sessionOptMaps = {};
 let autoNextTimer = null;
 let aiLoadingIds = new Set();
 let aiErrors = {}; // { [qid]: msg }
-let syncStatus = secrets.gistToken ? "idle" : "off"; // off | idle | syncing | ok | err
+let syncStatus = secrets.gistToken ? "idle" : "off"; // off | idle | syncing | ok | err | cooldown
 let syncErrMsg = "";
 let syncDebounceTimer = null;
 let lastVisibilityPullAt = 0;
+let syncInFlight = false;
+let hasPendingPush = false;
+let lastPushAt = 0;
+let lastPushedJson = "";
 
 let examState = {
   phase: "setup",
@@ -759,18 +777,29 @@ function loadSecrets() {
     }
     res.gistToken = parsed.gistToken || "";
     res.gistId = parsed.gistId || "";
+    res.gistEtag = parsed.gistEtag || "";
+    res.autoSync = parsed.autoSync !== undefined ? Boolean(parsed.autoSync) : true;
     res.lastSyncedAt = parsed.lastSyncedAt || 0;
+    res.rateLimitUntil = parsed.rateLimitUntil || 0;
+    res.rateLimitRemaining = parsed.rateLimitRemaining ?? null;
     return res;
   } catch (e) {
     return structuredClone(DEFAULT_SECRETS);
   }
 }
 
+function saveLocalOnly() {
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+}
+
 function saveState(skipSync = false) {
   state.updatedAt = Date.now();
   localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
   if (!skipSync && secrets.gistToken && secrets.gistId) {
-    schedulePushGist();
+    hasPendingPush = true;
+    if (secrets.autoSync !== false) {
+      schedulePushGist();
+    }
   }
 }
 
@@ -825,8 +854,13 @@ function updateTopButtons() {
   }
 
   const syncBtn = document.getElementById("btnSyncConfig");
+  const now = Date.now();
   if (!secrets.gistToken) {
     syncBtn.textContent = "☁️ 多设备同步";
+  } else if (secrets.rateLimitUntil && now < secrets.rateLimitUntil) {
+    const d = new Date(secrets.rateLimitUntil);
+    const hms = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
+    syncBtn.textContent = `⏳ 限流冷却至 ${hms}`;
   } else if (syncStatus === "syncing") {
     syncBtn.textContent = "☁️ 同步中...";
   } else if (syncStatus === "err") {
@@ -953,6 +987,9 @@ async function generateExplanation(qid, force = false) {
     aiErrors[qid] = err.message || "请求失败，请检查网络或 API Key";
   } finally {
     aiLoadingIds.delete(qid);
+    if (aiLoadingIds.size === 0 && secrets.gistToken && secrets.gistId && secrets.autoSync !== false && hasPendingPush) {
+      schedulePushGist();
+    }
     render();
   }
 }
@@ -1166,38 +1203,92 @@ async function testAiConnection() {
 }
 
 // ==================== GITHUB GIST SYNC ENGINE ====================
+function isRateLimited() {
+  return Boolean(secrets.rateLimitUntil && Date.now() < secrets.rateLimitUntil);
+}
+
 function openSyncModal() {
   document.getElementById("inpGistToken").value = secrets.gistToken || "";
   document.getElementById("inpGistId").value = secrets.gistId || "";
+  document.getElementById("chkAutoSync").checked = secrets.autoSync !== false;
   renderSyncDetail();
   document.getElementById("syncModal").classList.add("open");
+}
+
+function toggleAutoSync(checked) {
+  secrets.autoSync = checked;
+  saveSecrets();
+  renderSyncDetail();
+  if (checked && hasPendingPush && secrets.gistToken && secrets.gistId && !isRateLimited()) {
+    schedulePushGist();
+  }
 }
 
 function renderSyncDetail() {
   const el = document.getElementById("syncStatusDetail");
   if (!el) return;
+  const remInfo = secrets.rateLimitRemaining !== null && secrets.rateLimitRemaining !== undefined
+    ? ` · 剩余配额 ${secrets.rateLimitRemaining}`
+    : "";
   if (!secrets.gistToken) {
     el.innerHTML = "当前状态：<strong>未连接云同步</strong>（仅保存在本机浏览器）";
+  } else if (isRateLimited()) {
+    const untilStr = new Date(secrets.rateLimitUntil).toLocaleTimeString();
+    el.innerHTML = `当前状态：<strong style="color:var(--warn)">⏳ 触发 GitHub 限流冷却中</strong><br>本地刷题进度、错题和 AI 解析已安全保存在当前浏览器，不会丢失。<br>后台自动同步已暂停，预计 <strong>${untilStr}</strong> 后自动恢复（请勿频繁连点同步）。`;
   } else if (syncStatus === "err") {
-    el.innerHTML = `当前状态：<strong style="color:var(--danger)">同步异常</strong>（${escapeHtml(syncErrMsg)}）`;
+    el.innerHTML = `当前状态：<strong style="color:var(--danger)">同步异常</strong>（${escapeHtml(syncErrMsg)}）<br>提示：本地数据已安全保存；若为临时限流，请稍等几分钟后再试。`;
   } else {
     const t = secrets.lastSyncedAt ? new Date(secrets.lastSyncedAt).toLocaleString() : "尚未同步";
-    el.innerHTML = `当前状态：<strong style="color:var(--success)">已绑定私有 Gist</strong><br>Gist ID：<code>${escapeHtml(secrets.gistId || "待匹配")}</code><br>上次同步：${t}`;
+    const modeStr = secrets.autoSync !== false ? "后台合并自动同步（防限流）" : "仅手动同步";
+    el.innerHTML = `当前状态：<strong style="color:var(--success)">已绑定私有 Gist</strong>（${modeStr}${remInfo}）<br>Gist ID：<code>${escapeHtml(secrets.gistId || "待匹配")}</code><br>上次同步：${t}`;
   }
 }
 
 async function gistApi(path, token, options = {}) {
+  const headers = {
+    "Accept": "application/vnd.github+json",
+    "Authorization": `Bearer ${token}`,
+    ...(options.body ? { "Content-Type": "application/json" } : {}),
+    ...(options.etag ? { "If-None-Match": options.etag } : {})
+  };
   const resp = await fetch(`https://api.github.com${path}`, {
-    ...options,
-    headers: {
-      "Accept": "application/vnd.github+json",
-      "Authorization": `Bearer ${token}`,
-      ...(options.body ? { "Content-Type": "application/json" } : {})
-    }
+    method: options.method || "GET",
+    body: options.body,
+    headers
   });
+
+  const remHeader = resp.headers.get("X-RateLimit-Remaining");
+  if (remHeader !== null && !Number.isNaN(Number(remHeader))) {
+    secrets.rateLimitRemaining = Number(remHeader);
+  }
+  const etag = resp.headers.get("ETag") || "";
+
+  if (resp.status === 304) {
+    return { __notModified: true, etag: etag || options.etag || "" };
+  }
+
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
-    throw new Error(data.message || `GitHub API HTTP ${resp.status}`);
+    const msg = data.message || `GitHub API HTTP ${resp.status}`;
+    if (resp.status === 403 || resp.status === 429 || /rate limit|abuse|secondary/i.test(msg)) {
+      const retryAfterSec = Number(resp.headers.get("Retry-After"));
+      const resetEpochSec = Number(resp.headers.get("X-RateLimit-Reset"));
+      let waitMs = 180000; // Secondary rate limit default cooldown: 3 minutes
+      if (retryAfterSec > 0) {
+        waitMs = retryAfterSec * 1000;
+      } else if (secrets.rateLimitRemaining === 0 && resetEpochSec > 0) {
+        waitMs = Math.max(60000, resetEpochSec * 1000 - Date.now() + 3000);
+      }
+      secrets.rateLimitUntil = Date.now() + Math.min(waitMs, 3600000);
+      saveSecrets();
+      const untilStr = new Date(secrets.rateLimitUntil).toLocaleTimeString();
+      throw new Error(`触发 GitHub 频率限制，已自动暂停同步至 ${untilStr}（本地数据安全，请勿频繁点击）`);
+    }
+    throw new Error(msg);
+  }
+
+  if (etag && data && typeof data === "object") {
+    data.__etag = etag;
   }
   return data;
 }
@@ -1273,7 +1364,13 @@ async function connectAndSyncGist() {
   const token = document.getElementById("inpGistToken").value.trim();
   const manualId = document.getElementById("inpGistId").value.trim();
   if (!token) return alert("请先填写 GitHub Token");
+  if (isRateLimited()) {
+    renderSyncDetail();
+    return showToast(`正在限流冷却中，请等到 ${new Date(secrets.rateLimitUntil).toLocaleTimeString()} 后再试`);
+  }
+  if (syncInFlight) return;
 
+  syncInFlight = true;
   syncStatus = "syncing";
   updateTopButtons();
   renderSyncDetail();
@@ -1291,13 +1388,19 @@ async function connectAndSyncGist() {
       } catch (e) {}
     }
 
-    await gistApi(`/gists/${gist.id}`, token, {
+    const contentJson = JSON.stringify(state);
+    const updated = await gistApi(`/gists/${gist.id}`, token, {
       method: "PATCH",
       body: JSON.stringify({
-        files: { [GIST_FILENAME]: { content: JSON.stringify(state) } }
+        files: { [GIST_FILENAME]: { content: contentJson } }
       })
     });
 
+    lastPushedJson = contentJson;
+    lastPushAt = Date.now();
+    hasPendingPush = false;
+    secrets.gistEtag = updated.__etag || gist.__etag || "";
+    secrets.rateLimitUntil = 0;
     secrets.lastSyncedAt = Date.now();
     syncStatus = "ok";
     syncErrMsg = "";
@@ -1309,28 +1412,50 @@ async function connectAndSyncGist() {
     render();
     showToast("☁️ 多设备云同步已连接并完成合并！");
   } catch (err) {
-    syncStatus = "err";
+    syncStatus = isRateLimited() ? "cooldown" : "err";
     syncErrMsg = err.message;
     updateTopButtons();
     renderSyncDetail();
     showToast(`同步失败：${err.message}`);
+  } finally {
+    syncInFlight = false;
   }
 }
 
 async function pullFromGist(silent = false) {
   if (!secrets.gistToken || !secrets.gistId) return;
+  if (isRateLimited()) {
+    if (!silent) showToast(`限流冷却中，预计 ${new Date(secrets.rateLimitUntil).toLocaleTimeString()} 后恢复`);
+    return;
+  }
+  if (syncInFlight) return;
+
+  syncInFlight = true;
   syncStatus = "syncing";
   updateTopButtons();
   try {
-    const gist = await gistApi(`/gists/${secrets.gistId}`, secrets.gistToken);
+    const gist = await gistApi(`/gists/${secrets.gistId}`, secrets.gistToken, {
+      etag: silent ? secrets.gistEtag : ""
+    });
+    if (gist.__notModified) {
+      secrets.lastSyncedAt = Date.now();
+      syncStatus = "ok";
+      syncErrMsg = "";
+      saveSecrets();
+      renderSyncDetail();
+      if (!silent) showToast("☁️ 云端暂无新变化");
+      return;
+    }
+    if (gist.__etag) secrets.gistEtag = gist.__etag;
     const fileObj = gist.files && gist.files[GIST_FILENAME];
     if (fileObj && fileObj.content) {
       const remoteState = JSON.parse(fileObj.content);
       state = mergeStates(state, remoteState);
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      saveLocalOnly();
       syncSettingsUI();
       render();
     }
+    secrets.rateLimitUntil = 0;
     secrets.lastSyncedAt = Date.now();
     syncStatus = "ok";
     syncErrMsg = "";
@@ -1338,25 +1463,52 @@ async function pullFromGist(silent = false) {
     renderSyncDetail();
     if (!silent) showToast("⬇️ 已从云端拉取并合并最新进度");
   } catch (err) {
-    syncStatus = "err";
+    syncStatus = isRateLimited() ? "cooldown" : "err";
     syncErrMsg = err.message;
     updateTopButtons();
     renderSyncDetail();
     if (!silent) showToast(`拉取失败：${err.message}`);
+  } finally {
+    syncInFlight = false;
   }
 }
 
 async function pushToGist(silent = true) {
   if (!secrets.gistToken || !secrets.gistId) return;
+  if (isRateLimited()) {
+    if (!silent) showToast(`限流冷却中，预计 ${new Date(secrets.rateLimitUntil).toLocaleTimeString()} 后恢复`);
+    return;
+  }
+  if (syncInFlight) {
+    hasPendingPush = true;
+    return;
+  }
+  if (silent && aiLoadingIds.size > 0) {
+    hasPendingPush = true;
+    return;
+  }
+
+  const contentJson = JSON.stringify(state);
+  if (silent && contentJson === lastPushedJson) {
+    hasPendingPush = false;
+    return;
+  }
+
+  syncInFlight = true;
   syncStatus = "syncing";
   updateTopButtons();
   try {
-    await gistApi(`/gists/${secrets.gistId}`, secrets.gistToken, {
+    const updated = await gistApi(`/gists/${secrets.gistId}`, secrets.gistToken, {
       method: "PATCH",
       body: JSON.stringify({
-        files: { [GIST_FILENAME]: { content: JSON.stringify(state) } }
+        files: { [GIST_FILENAME]: { content: contentJson } }
       })
     });
+    lastPushedJson = contentJson;
+    lastPushAt = Date.now();
+    hasPendingPush = false;
+    if (updated.__etag) secrets.gistEtag = updated.__etag;
+    secrets.rateLimitUntil = 0;
     secrets.lastSyncedAt = Date.now();
     syncStatus = "ok";
     syncErrMsg = "";
@@ -1364,17 +1516,25 @@ async function pushToGist(silent = true) {
     renderSyncDetail();
     if (!silent) showToast("⬆️ 已推送本地进度到云端");
   } catch (err) {
-    syncStatus = "err";
+    syncStatus = isRateLimited() ? "cooldown" : "err";
     syncErrMsg = err.message;
     updateTopButtons();
     renderSyncDetail();
     if (!silent) showToast(`推送失败：${err.message}`);
+  } finally {
+    syncInFlight = false;
   }
 }
 
 function schedulePushGist() {
+  if (!secrets.gistToken || !secrets.gistId || secrets.autoSync === false || isRateLimited()) return;
   clearTimeout(syncDebounceTimer);
-  syncDebounceTimer = setTimeout(() => pushToGist(true), 1500);
+  if (aiLoadingIds.size > 0) return; // Wait until AI explanation batch finishes
+  const elapsed = Date.now() - lastPushAt;
+  const waitMs = Math.max(PUSH_DEBOUNCE_MS, MIN_PUSH_INTERVAL_MS - elapsed);
+  syncDebounceTimer = setTimeout(() => {
+    if (hasPendingPush) pushToGist(true);
+  }, waitMs);
 }
 
 function manualSync(dir) {
@@ -1386,9 +1546,14 @@ function manualSync(dir) {
 }
 
 function disconnectGist() {
+  clearTimeout(syncDebounceTimer);
   secrets.gistToken = "";
   secrets.gistId = "";
+  secrets.gistEtag = "";
   secrets.lastSyncedAt = 0;
+  secrets.rateLimitUntil = 0;
+  secrets.rateLimitRemaining = null;
+  hasPendingPush = false;
   syncStatus = "off";
   syncErrMsg = "";
   saveSecrets();
@@ -1419,10 +1584,10 @@ function getDisplayOptions(scope, q) {
 function isFamiliar(id) { return state.familiarIds.includes(id); }
 function isInWrongBook(id) { return state.wrongBookIds.includes(id); }
 
-function addToWrongBook(id, silent = false) {
+function addToWrongBook(id, silent = false, skipSave = false) {
   if (!isInWrongBook(id)) {
     state.wrongBookIds.push(id);
-    saveState();
+    if (!skipSave) saveState();
   }
   if (!silent) showToast(`已将第 ${id} 题加入错题本`);
 }
@@ -1477,7 +1642,7 @@ function ensureRandOrder() {
       order = order.concat(shuffleArray(missing));
     }
     state.randProgress.order = order;
-    saveState();
+    saveLocalOnly();
   }
   return order;
 }
@@ -1493,7 +1658,7 @@ function ensureWrongOrder() {
       : state.wrongBookIds.slice().sort((a, b) => a - b);
     state.wrongProgress.order = order;
     if (state.wrongProgress.currentIndex >= order.length) state.wrongProgress.currentIndex = 0;
-    saveState();
+    saveLocalOnly();
   }
   return order;
 }
@@ -1727,7 +1892,7 @@ function stepPractice(mode, delta) {
   const next = progress.currentIndex + delta;
   if (next >= 0 && next < ids.length) {
     progress.currentIndex = next;
-    saveState();
+    saveLocalOnly();
     render();
   }
 }
@@ -1735,7 +1900,7 @@ function stepPractice(mode, delta) {
 function jumpPractice(mode, idx) {
   const progress = mode === "seq" ? state.seqProgress : mode === "rand" ? state.randProgress : state.wrongProgress;
   progress.currentIndex = idx;
-  saveState();
+  saveLocalOnly();
   render();
 }
 
@@ -1950,7 +2115,7 @@ function submitExam() {
     if (examState.answers[id] !== q.ans) {
       wrongIds.push(id);
       state.wrongCounts[id] = (state.wrongCounts[id] || 0) + 1;
-      if (state.settings.autoAddWrong) addToWrongBook(id, true);
+      if (state.settings.autoAddWrong) addToWrongBook(id, true, true);
     }
   });
   saveState();
@@ -1972,7 +2137,7 @@ function addExamWrongsToBook() {
   let added = 0;
   examState.questionIds.forEach(id => {
     if (examState.answers[id] !== MC_MAP[id].ans && !isInWrongBook(id)) {
-      addToWrongBook(id, true);
+      addToWrongBook(id, true, true);
       added++;
     }
   });
@@ -2210,11 +2375,16 @@ document.getElementById("chkAutoNext").addEventListener("change", e => {
 });
 
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible" && secrets.gistToken && secrets.gistId) {
-    const now = Date.now();
-    if (now - lastVisibilityPullAt > 10000) {
+  if (!secrets.gistToken || !secrets.gistId || secrets.autoSync === false || isRateLimited()) return;
+  const now = Date.now();
+  if (document.visibilityState === "visible") {
+    if (now - lastVisibilityPullAt > PULL_VISIBILITY_INTERVAL_MS) {
       lastVisibilityPullAt = now;
       pullFromGist(true);
+    }
+  } else if (document.visibilityState === "hidden") {
+    if (hasPendingPush && aiLoadingIds.size === 0 && (now - lastPushAt > 15000)) {
+      pushToGist(true);
     }
   }
 });
@@ -2266,7 +2436,7 @@ document.addEventListener("keydown", e => {
 
 syncSettingsUI();
 render();
-if (secrets.gistToken && secrets.gistId) {
+if (secrets.gistToken && secrets.gistId && secrets.autoSync !== false && !isRateLimited()) {
   pullFromGist(true);
 }
 </script>
