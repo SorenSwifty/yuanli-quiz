@@ -346,6 +346,39 @@
   .sheet-item.done-ok { background: var(--success-soft); color: var(--success); border-color: #86efac; }
   .sheet-item.done-err { background: var(--danger-soft); color: var(--danger); border-color: #fca5a5; }
   .sheet-item.done-ans { background: var(--primary-soft); color: var(--primary); border-color: #93c5fd; }
+  .sheet-item.flagged { border: 2px solid var(--warn); box-shadow: 0 0 0 1px #fde68a; }
+  .stat-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 2px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+  }
+  .mastery-high { background: var(--success-soft); color: var(--success); border-color: #bbf7d0; }
+  .mastery-good { background: var(--primary-soft); color: var(--primary); border-color: #bfdbfe; }
+  .mastery-warn { background: var(--warn-soft); color: #b45309; border-color: #fde68a; }
+  .mastery-bad { background: var(--danger-soft); color: var(--danger); border-color: #fecaca; }
+  .mastery-neutral { background: var(--bg); color: var(--muted); border-color: var(--border); }
+  @keyframes flashPulse {
+    0% { box-shadow: 0 0 0 0 rgba(37, 99, 235, 0.55); background: #eff6ff; }
+    100% { box-shadow: 0 0 0 12px rgba(37, 99, 235, 0); background: #fff; }
+  }
+  .flash-target { animation: flashPulse 1.4s ease-out; }
+  .history-chip {
+    display: inline-block;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 6px;
+    background: var(--danger-soft);
+    color: var(--danger);
+    border: 1px solid #fecaca;
+    cursor: pointer;
+  }
+  .history-chip:hover { background: #fee2e2; }
 
   .exam-setup { text-align: center; padding: 24px 12px; }
   .count-pills { display: flex; justify-content: center; flex-wrap: wrap; gap: 12px; margin: 20px 0; }
@@ -560,7 +593,7 @@
 </div>
 
 <div class="container" id="app"></div>
-<div class="shortcut-tip">快捷键：1~4 或 A~D 选答案 · ← / → 切换上下题 · W 加入/移出错题本 · F 标记已熟悉</div>
+<div class="shortcut-tip">快捷键：1~4 或 A~D 选答案 · ← / → 切换上下题 · W 加入/移出错题本 · F 标记已熟悉 · M 考试标记存疑</div>
 <div class="toast" id="toast"></div>
 
 <!-- AI Settings Modal -->
@@ -665,9 +698,11 @@ const DEFAULT_STATE = {
   familiarIds: [],
   wrongBookIds: [],
   wrongCounts: {},
+  qStats: {}, // { [qid]: { attempts: 0, wrongs: 0, streak: 0 } }
+  examHistory: [], // [{ id, timestamp, totalCount, correctCount, wrongCount, accuracy, elapsedSec, questionIds, answers, flaggedIds, wrongIds }]
   seqProgress: { currentIndex: 0, records: {} },
   randProgress: { order: [], currentIndex: 0, records: {} },
-  wrongProgress: { order: [], currentIndex: 0, records: {}, mode: "seq" },
+  wrongProgress: { order: [], currentIndex: 0, records: {}, mode: "freq" },
   saMasteredIds: [],
   saNotes: {},
   explanations: {}, // { [qid]: { text, provider, providerName, model, updatedAt } }
@@ -721,6 +756,8 @@ let examState = {
   questionIds: [],
   currentIndex: 0,
   answers: {},
+  flaggedIds: [],
+  viewingHistoryId: null,
   startTime: 0,
   elapsedSec: 0,
   timerId: null,
@@ -728,32 +765,114 @@ let examState = {
 };
 
 let wrongSubView = "quiz";
+let wrongListSort = "freq"; // freq | seq
 let saVersionMode = "concise"; // concise | textbook | both
 let saCardVersionOverride = {}; // qid -> concise | textbook
 let saViewMode = "full";
 let saRevealed = {};
 let saPointRevealed = {};
 let famSearch = "";
+let searchQuery = "";
+let searchFilter = "all"; // all | wrong | undone
 let modalAiProvider = secrets.activeProvider || "qwen";
 
 const MC_MAP = Object.fromEntries(MC_QUESTIONS.map(q => [q.id, q]));
 
+function reconcileQStats(st) {
+  st.qStats = st.qStats || {};
+  st.wrongCounts = st.wrongCounts || {};
+  st.examHistory = Array.isArray(st.examHistory) ? st.examHistory : [];
+  const wbSet = new Set(st.wrongBookIds || []);
+  const progs = [st.seqProgress?.records || {}, st.randProgress?.records || {}, st.wrongProgress?.records || {}];
+
+  for (const q of MC_QUESTIONS) {
+    const id = q.id;
+    const cur = st.qStats[id] || { attempts: 0, wrongs: 0, streak: 0 };
+    let minWrongs = Math.max(cur.wrongs || 0, st.wrongCounts[id] || 0, wbSet.has(id) ? 1 : 0);
+    let minAttempts = Math.max(cur.attempts || 0, minWrongs);
+    let hasAnyRec = false;
+    for (const recs of progs) {
+      if (recs[id]) {
+        hasAnyRec = true;
+        if (!recs[id].isCorrect && minWrongs === 0) minWrongs = 1;
+      }
+    }
+    if (hasAnyRec && minAttempts === 0) minAttempts = 1;
+    if (minAttempts > 0 || minWrongs > 0) {
+      st.qStats[id] = {
+        attempts: Math.max(minAttempts, minWrongs),
+        wrongs: minWrongs,
+        streak: cur.streak || 0
+      };
+      st.wrongCounts[id] = minWrongs;
+    }
+  }
+  return st;
+}
+
+function getQStat(qid) {
+  const s = (state.qStats && state.qStats[qid]) || null;
+  if (!s) return { attempts: 0, wrongs: 0, streak: 0 };
+  return { attempts: s.attempts || 0, wrongs: s.wrongs || 0, streak: s.streak || 0 };
+}
+
+function recordQuestionAttempt(qid, isCorrect) {
+  state.qStats = state.qStats || {};
+  const cur = getQStat(qid);
+  cur.attempts += 1;
+  if (isCorrect) {
+    cur.streak += 1;
+  } else {
+    cur.wrongs += 1;
+    cur.streak = 0;
+    state.wrongCounts[qid] = cur.wrongs;
+  }
+  state.qStats[qid] = cur;
+}
+
+function renderMasteryBadge(qid) {
+  const s = getQStat(qid);
+  if (s.attempts === 0) {
+    return `<span class="stat-pill mastery-neutral">未作答 · 答 0 次 / 错 0 次</span>`;
+  }
+  const rate = Math.round(((s.attempts - s.wrongs) / s.attempts) * 100);
+  let cls = "mastery-good";
+  let label = "初学";
+  if (s.wrongs === 0) {
+    cls = s.attempts >= 2 ? "mastery-high" : "mastery-good";
+    label = s.attempts >= 2 ? "熟练" : "初次答对";
+  } else if (s.streak >= 2) {
+    cls = "mastery-high";
+    label = `渐熟(连对${s.streak}次)`;
+  } else if (s.wrongs >= 3 || rate < 50) {
+    cls = "mastery-bad";
+    label = "高频易错";
+  } else {
+    cls = "mastery-warn";
+    label = "需巩固";
+  }
+  return `<span class="stat-pill ${cls}">答 ${s.attempts} 次 · 错 ${s.wrongs} 次（${rate}% · ${label}）</span>`;
+}
+
 function loadState() {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return structuredClone(DEFAULT_STATE);
+    if (!raw) return reconcileQStats(structuredClone(DEFAULT_STATE));
     const parsed = JSON.parse(raw);
-    return {
+    const st = {
       ...structuredClone(DEFAULT_STATE),
       ...parsed,
+      qStats: parsed.qStats || {},
+      examHistory: Array.isArray(parsed.examHistory) ? parsed.examHistory : [],
       seqProgress: { ...DEFAULT_STATE.seqProgress, ...(parsed.seqProgress || {}) },
       randProgress: { ...DEFAULT_STATE.randProgress, ...(parsed.randProgress || {}) },
       wrongProgress: { ...DEFAULT_STATE.wrongProgress, ...(parsed.wrongProgress || {}) },
       explanations: parsed.explanations || {},
       settings: { ...DEFAULT_STATE.settings, ...(parsed.settings || {}) }
     };
+    return reconcileQStats(st);
   } catch (e) {
-    return structuredClone(DEFAULT_STATE);
+    return reconcileQStats(structuredClone(DEFAULT_STATE));
   }
 }
 
@@ -1321,15 +1440,45 @@ function mergeStates(localSt, remoteSt) {
     mergedWrongCounts[qid] = Math.max(mergedWrongCounts[qid] || 0, cnt || 0);
   }
 
+  const mergedQStats = {};
+  const allStatKeys = new Set([
+    ...Object.keys(localSt.qStats || {}),
+    ...Object.keys(remoteSt.qStats || {})
+  ]);
+  for (const k of allStatKeys) {
+    const ls = (localSt.qStats && localSt.qStats[k]) || { attempts: 0, wrongs: 0, streak: 0 };
+    const rs = (remoteSt.qStats && remoteSt.qStats[k]) || { attempts: 0, wrongs: 0, streak: 0 };
+    mergedQStats[k] = {
+      attempts: Math.max(ls.attempts || 0, rs.attempts || 0),
+      wrongs: Math.max(ls.wrongs || 0, rs.wrongs || 0),
+      streak: (remoteSt.updatedAt || 0) > (localSt.updatedAt || 0) ? (rs.streak || 0) : (ls.streak || 0)
+    };
+  }
+
+  const examMap = new Map();
+  for (const rec of [...(localSt.examHistory || []), ...(remoteSt.examHistory || [])]) {
+    if (rec && rec.id) {
+      const prev = examMap.get(rec.id);
+      if (!prev || (rec.flaggedIds && rec.flaggedIds.length > (prev.flaggedIds || []).length)) {
+        examMap.set(rec.id, rec);
+      }
+    }
+  }
+  const mergedExamHistory = [...examMap.values()]
+    .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0))
+    .slice(0, 100);
+
   const useRemotePrimary = (remoteSt.updatedAt || 0) > (localSt.updatedAt || 0);
 
-  return {
+  return reconcileQStats({
     ...structuredClone(DEFAULT_STATE),
     ...(useRemotePrimary ? remoteSt : localSt),
     updatedAt: Math.max(localSt.updatedAt || 0, remoteSt.updatedAt || 0),
     familiarIds: [...new Set([...(localSt.familiarIds || []), ...(remoteSt.familiarIds || [])])],
     wrongBookIds: [...new Set([...(localSt.wrongBookIds || []), ...(remoteSt.wrongBookIds || [])])],
     wrongCounts: mergedWrongCounts,
+    qStats: mergedQStats,
+    examHistory: mergedExamHistory,
     seqProgress: pickNewerProgress(localSt.seqProgress, remoteSt.seqProgress),
     randProgress: pickNewerProgress(localSt.randProgress, remoteSt.randProgress),
     wrongProgress: pickNewerProgress(localSt.wrongProgress, remoteSt.wrongProgress),
@@ -1337,7 +1486,7 @@ function mergeStates(localSt, remoteSt) {
     saNotes: { ...(localSt.saNotes || {}), ...(remoteSt.saNotes || {}) },
     explanations: mergedExp,
     settings: useRemotePrimary ? { ...DEFAULT_STATE.settings, ...(remoteSt.settings || {}) } : localSt.settings
-  };
+  });
 }
 
 async function findOrCreateGist(token, manualId) {
@@ -1649,15 +1798,31 @@ function ensureRandOrder() {
   return order;
 }
 
+function sortWrongIdsByFreq(ids) {
+  return ids.slice().sort((a, b) => {
+    const sa = getQStat(a);
+    const sb = getQStat(b);
+    if (sb.wrongs !== sa.wrongs) return sb.wrongs - sa.wrongs;
+    const ra = sa.attempts > 0 ? sa.wrongs / sa.attempts : 0;
+    const rb = sb.attempts > 0 ? sb.wrongs / sb.attempts : 0;
+    if (rb !== ra) return rb - ra;
+    return a - b;
+  });
+}
+
 function ensureWrongOrder() {
   const wbSet = new Set(state.wrongBookIds);
   let order = state.wrongProgress.order.filter(id => wbSet.has(id));
   const inOrder = new Set(order);
   const missing = [...wbSet].filter(id => !inOrder.has(id));
   if (missing.length > 0 || order.length !== state.wrongBookIds.length) {
-    order = state.wrongProgress.mode === "rand"
-      ? shuffleArray(state.wrongBookIds)
-      : state.wrongBookIds.slice().sort((a, b) => a - b);
+    if (state.wrongProgress.mode === "rand") {
+      order = shuffleArray(state.wrongBookIds);
+    } else if (state.wrongProgress.mode === "seq") {
+      order = state.wrongBookIds.slice().sort((a, b) => a - b);
+    } else {
+      order = sortWrongIdsByFreq(state.wrongBookIds);
+    }
     state.wrongProgress.order = order;
     if (state.wrongProgress.currentIndex >= order.length) state.wrongProgress.currentIndex = 0;
     saveLocalOnly();
@@ -1669,10 +1834,11 @@ function renderTabs() {
   const tabs = [
     { id: "seq", label: "顺序刷题", badge: `${getSeqActiveIds().length}` },
     { id: "rand", label: "乱序刷题" },
-    { id: "exam", label: "考试模式" },
+    { id: "exam", label: "考试模式", badge: state.examHistory.length ? `${state.examHistory.length}场` : undefined },
     { id: "wrong", label: "错题本", badge: `${state.wrongBookIds.length}` },
     { id: "familiar", label: "已熟悉", badge: `${state.familiarIds.length}` },
-    { id: "short", label: "简答题背诵", badge: `${SA_QUESTIONS.length}` }
+    { id: "short", label: "简答题背诵", badge: `${SA_QUESTIONS.length}` },
+    { id: "search", label: "🔍 搜题" }
   ];
   const el = document.getElementById("navTabs");
   el.innerHTML = tabs.map(t => `
@@ -1748,6 +1914,7 @@ function renderPracticeView(mode) {
       <button onclick="resetPractice('rand')">重置本轮记录</button>`;
   } else {
     headerControls = `
+      <button class="${state.wrongProgress.mode === 'freq' || !state.wrongProgress.mode ? 'soft-danger' : ''}" onclick="setWrongOrder('freq')">🔥 错次优先</button>
       <button class="${state.wrongProgress.mode === 'seq' ? 'soft-primary' : ''}" onclick="setWrongOrder('seq')">按题号顺序</button>
       <button class="${state.wrongProgress.mode === 'rand' ? 'soft-primary' : ''}" onclick="setWrongOrder('rand')">🔀 错题乱序</button>
       <button onclick="resetPractice('wrong')">重置错题作答</button>`;
@@ -1757,14 +1924,19 @@ function renderPracticeView(mode) {
   let analysisHtml = "";
   if (rec) {
     const inWB = isInWrongBook(qid);
+    const qSt = getQStat(qid);
     const ansLabel = state.settings.shuffleOptions
       ? `<strong>${dispCorrect}</strong>（原卷 ${q.ans}）`
       : `<strong>${q.ans}</strong>`;
     if (rec.isCorrect) {
       feedbackHtml = `
         <div class="feedback-box ok">
-          <div>✅ <strong>回答正确！</strong> 正确答案：${ansLabel}</div>
+          <div>
+            ✅ <strong>回答正确！</strong> 正确答案：${ansLabel}
+            ${mode === "wrong" && qSt.streak >= 2 ? `<span style="margin-left:8px;font-size:12.5px;color:#15803d;">（已连对 ${qSt.streak} 次，可考虑移出错题本）</span>` : ""}
+          </div>
           <div class="btn-group">
+            <button onclick="redoPracticeQuestion('${mode}', ${qid})">🔄 重做本题</button>
             ${mode === "wrong" && inWB ? `<button class="soft-success" onclick="removeFromWrongBook(${qid});render();">✓ 已掌握，移出错题本</button>` : ""}
             <button class="soft-warn" onclick="markFamiliarAndSkip(${qid}, '${mode}')">⭐ 标记已熟悉并跳过</button>
           </div>
@@ -1777,6 +1949,7 @@ function renderPracticeView(mode) {
         <div class="feedback-box err">
           <div>❌ <strong>回答错误</strong> · 正确答案：${ansLabel}</div>
           <div class="btn-group">
+            <button onclick="redoPracticeQuestion('${mode}', ${qid})">🔄 重做本题</button>
             ${wbBtn}
             <button class="soft-warn" onclick="markFamiliarAndSkip(${qid}, '${mode}')">⭐ 标记已熟悉并跳过</button>
           </div>
@@ -1789,19 +1962,23 @@ function renderPracticeView(mode) {
   if (showGrid) {
     gridHtml = `
       <div class="card">
-        <div style="display:flex;justify-content:space-between;align-items:center;">
+        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;">
           <strong>题号导航（共 ${ids.length} 题，已做 ${doneCount} 题）</strong>
-          <button onclick="showGrid=false;render();">收起</button>
+          <div class="btn-group">
+            <button class="soft-primary" onclick="jumpFirstUndone('${mode}')">🎯 跳到首道未做题</button>
+            <button onclick="showGrid=false;render();">收起</button>
+          </div>
         </div>
         <div class="grid-sheet">
           ${ids.map((id, i) => {
             const r = progress.records[id];
+            const st = getQStat(id);
             const cls = [
               "sheet-item",
               i === progress.currentIndex ? "current" : "",
               r ? (r.isCorrect ? "done-ok" : "done-err") : ""
             ].join(" ");
-            return `<button class="${cls}" onclick="jumpPractice('${mode}', ${i})">${id}</button>`;
+            return `<button class="${cls}" title="原题 #${id} · 累计答 ${st.attempts} 次 / 错 ${st.wrongs} 次" onclick="jumpPractice('${mode}', ${i})">${id}</button>`;
           }).join("")}
         </div>
       </div>`;
@@ -1811,7 +1988,7 @@ function renderPracticeView(mode) {
     <div class="card">
       <div class="progress-header">
         <div>
-          <strong>${mode === "seq" ? "顺序刷题" : mode === "rand" ? "乱序刷题" : "错题重刷"}</strong>
+          <strong>${mode === "seq" ? "顺序刷题" : mode === "rand" ? "乱序刷题" : "错题重刷（" + (state.wrongProgress.mode === "seq" ? "题号序" : state.wrongProgress.mode === "rand" ? "乱序" : "错次优先") + "）"}</strong>
           <span style="color:var(--muted);font-size:13px;margin-left:8px;">
             进度 ${progress.currentIndex + 1} / ${ids.length} · 已做 ${doneCount}（对 ${okCount}）
           </span>
@@ -1824,7 +2001,10 @@ function renderPracticeView(mode) {
       <div class="progress-bar-wrap"><div class="progress-bar-fill" style="width:${pct}%"></div></div>
 
       <div class="q-meta">
-        <span class="q-tag">原题号 #${q.id}</span>
+        <div class="btn-group">
+          <span class="q-tag">原题号 #${q.id}</span>
+          ${renderMasteryBadge(qid)}
+        </div>
         <div class="btn-group">
           <button class="${isInWrongBook(qid) ? 'soft-danger' : ''}" onclick="toggleWrongBook(${qid})">
             ${isInWrongBook(qid) ? "★ 已在错题本" : "☆ 加入错题本"}
@@ -1871,9 +2051,9 @@ function answerPractice(mode, qid, origKey) {
   const q = MC_MAP[qid];
   const isCorrect = origKey === q.ans;
   progress.records[qid] = { selectedKey: origKey, isCorrect };
-  if (!isCorrect) {
-    state.wrongCounts[qid] = (state.wrongCounts[qid] || 0) + 1;
-    if (state.settings.autoAddWrong) addToWrongBook(qid, true);
+  recordQuestionAttempt(qid, isCorrect);
+  if (!isCorrect && state.settings.autoAddWrong) {
+    addToWrongBook(qid, true, true);
   }
   saveState();
   render();
@@ -1885,6 +2065,23 @@ function answerPractice(mode, qid, origKey) {
   } else if (hasActiveAiKey() && !state.explanations[qid]) {
     generateExplanation(qid, false);
   }
+}
+
+function redoPracticeQuestion(mode, qid) {
+  const progress = mode === "seq" ? state.seqProgress : mode === "rand" ? state.randProgress : state.wrongProgress;
+  delete progress.records[qid];
+  saveLocalOnly();
+  render();
+}
+
+function jumpFirstUndone(mode) {
+  const ids = mode === "seq" ? getSeqActiveIds() : mode === "rand" ? ensureRandOrder() : ensureWrongOrder();
+  const progress = mode === "seq" ? state.seqProgress : mode === "rand" ? state.randProgress : state.wrongProgress;
+  const idx = ids.findIndex(id => !progress.records[id]);
+  if (idx === -1) return showToast("当前队列所有题目都已作答！");
+  progress.currentIndex = idx;
+  saveLocalOnly();
+  render();
 }
 
 function stepPractice(mode, delta) {
@@ -1924,22 +2121,87 @@ function reshuffleRand() {
 
 function setWrongOrder(orderMode) {
   state.wrongProgress.mode = orderMode;
-  state.wrongProgress.order = orderMode === "rand"
-    ? shuffleArray(state.wrongBookIds)
-    : state.wrongBookIds.slice().sort((a, b) => a - b);
+  if (orderMode === "rand") {
+    state.wrongProgress.order = shuffleArray(state.wrongBookIds);
+  } else if (orderMode === "seq") {
+    state.wrongProgress.order = state.wrongBookIds.slice().sort((a, b) => a - b);
+  } else {
+    state.wrongProgress.order = sortWrongIdsByFreq(state.wrongBookIds);
+  }
   state.wrongProgress.currentIndex = 0;
   saveState();
   render();
 }
 
 // ==================== EXAM MODE ====================
+function formatDuration(sec) {
+  const mm = String(Math.floor((sec || 0) / 60)).padStart(2, "0");
+  const ss = String((sec || 0) % 60).padStart(2, "0");
+  return `${mm}:${ss}`;
+}
+
+function renderExamHistorySection() {
+  const hist = state.examHistory || [];
+  if (hist.length === 0) {
+    return `
+      <div class="card" style="text-align:center;color:var(--muted);padding:24px;">
+        📜 暂无历史考试记录，完成一次模拟考试后将自动留存每次答卷与错题明细。
+      </div>`;
+  }
+  const avgAcc = Math.round(hist.reduce((s, h) => s + (h.accuracy || 0), 0) / hist.length);
+  const bestAcc = Math.max(...hist.map(h => h.accuracy || 0));
+  const allWrongSet = new Set(hist.flatMap(h => h.wrongIds || []));
+
+  return `
+    <div class="card">
+      <div class="progress-header">
+        <div>
+          <h3 style="margin:0;">📜 历次考试留存记录（共 ${hist.length} 场）</h3>
+          <div style="font-size:13px;color:var(--muted);margin-top:2px;">
+            平均正确率 <strong>${avgAcc}%</strong> · 最高正确率 <strong style="color:var(--success)">${bestAcc}%</strong> · 累计考错独立题数 ${allWrongSet.size} 题
+          </div>
+        </div>
+        <div class="btn-group">
+          ${allWrongSet.size > 0 ? `<button class="soft-danger" onclick="addAllHistoryWrongsToBook()">🔥 将历次考试错题全部加入错题本</button>` : ""}
+          <button onclick="clearExamHistory()">清空记录</button>
+        </div>
+      </div>
+
+      ${hist.map((rec, idx) => {
+        const dt = new Date(rec.timestamp).toLocaleString();
+        const wIds = rec.wrongIds || [];
+        return `
+          <div class="list-item">
+            <div class="q-meta">
+              <div class="btn-group">
+                <span class="q-tag">第 ${hist.length - idx} 场 · ${dt}</span>
+                <span class="stat-pill ${rec.accuracy >= 80 ? 'mastery-high' : rec.accuracy >= 60 ? 'mastery-warn' : 'mastery-bad'}">
+                  正确率 ${rec.accuracy}%（对 ${rec.correctCount} / ${rec.totalCount} · 错 ${rec.wrongCount} · 用时 ${formatDuration(rec.elapsedSec)}）
+                </span>
+              </div>
+              <div class="btn-group">
+                <button class="soft-primary" onclick="openExamHistory('${rec.id}')">📄 查看完整答卷</button>
+                <button class="soft-danger" onclick="deleteExamHistory('${rec.id}')">删除</button>
+              </div>
+            </div>
+            ${wIds.length > 0
+              ? `<div style="font-size:13px;color:var(--muted);display:flex;flex-wrap:wrap;align-items:center;gap:6px;">
+                  <span>错题原题号（点击直达）：</span>
+                  ${wIds.map(wid => `<button class="history-chip" onclick="openExamHistory('${rec.id}', ${wid})">#${wid}</button>`).join("")}
+                </div>`
+              : `<div style="font-size:13px;color:var(--success);font-weight:600;">🎉 本场全对，零错题！</div>`}
+          </div>`;
+      }).join("")}
+    </div>`;
+}
+
 function renderExamView() {
   if (examState.phase === "setup") {
     return `
       <div class="card exam-setup">
         <h2>📝 模拟考试模式</h2>
         <p style="color:var(--muted);max-width:540px;margin:8px auto;">
-          从全部 <strong>441</strong> 道单选题中随机不重复抽题（包含已熟悉题目）。答题期间不提示对错，交卷后统一判分并展示《马原（2023版）》教材与 AI 解析。
+          从全部 <strong>441</strong> 道单选题中随机不重复抽题（包含已熟悉题目）。答题期间不提示对错，可标记 🚩 存疑；交卷后统一判分、留存历史答卷，并展示《马原（2023版）》教材与 AI 解析。
         </p>
         <div style="margin-top:20px;font-weight:600;">请选择抽取题数：</div>
         <div class="count-pills">
@@ -1948,7 +2210,8 @@ function renderExamView() {
           `).join("")}
         </div>
         <button class="primary" style="padding:12px 36px;font-size:16px;font-weight:700;" onclick="startExam()">开始考试</button>
-      </div>`;
+      </div>
+      ${renderExamHistorySection()}`;
   }
 
   if (examState.phase === "running") {
@@ -1956,10 +2219,9 @@ function renderExamView() {
     const qid = ids[examState.currentIndex];
     const q = MC_MAP[qid];
     const selected = examState.answers[qid];
+    const isFlagged = examState.flaggedIds.includes(qid);
     const opts = getDisplayOptions("exam", q);
     const answeredCount = Object.keys(examState.answers).length;
-    const mm = String(Math.floor(examState.elapsedSec / 60)).padStart(2, "0");
-    const ss = String(examState.elapsedSec % 60).padStart(2, "0");
 
     return `
       <div class="card">
@@ -1967,7 +2229,7 @@ function renderExamView() {
           <div>
             <strong>模拟考试中</strong>
             <span style="color:var(--muted);font-size:13px;margin-left:8px;">
-              已答 ${answeredCount} / ${ids.length} 题 · 用时 <span id="examClock">${mm}:${ss}</span>
+              已答 ${answeredCount} / ${ids.length} 题 · 存疑 ${examState.flaggedIds.length} · 用时 <span id="examClock">${formatDuration(examState.elapsedSec)}</span>
             </span>
           </div>
           <div class="btn-group">
@@ -1979,7 +2241,11 @@ function renderExamView() {
 
         <div class="q-meta">
           <span class="q-tag">第 ${examState.currentIndex + 1} 题（原题号 #${q.id}）</span>
-          <span style="font-size:12px;color:var(--muted)">交卷前可随时修改答案</span>
+          <div class="btn-group">
+            <button class="${isFlagged ? 'soft-warn' : ''}" onclick="toggleExamFlag(${qid})">
+              ${isFlagged ? "🚩 已标记存疑（M）" : "🏳️ 标记存疑（M）"}
+            </button>
+          </div>
         </div>
 
         <div class="q-stem">${escapeHtml(q.q)}</div>
@@ -2002,12 +2268,14 @@ function renderExamView() {
         </div>
       </div>
       <div class="card">
-        <strong>答题卡（点击题号跳转）</strong>
+        <strong>答题卡（点击题号跳转，🚩 为存疑题）</strong>
         <div class="grid-sheet">
-          ${ids.map((id, i) => `
-            <button class="sheet-item ${i === examState.currentIndex ? "current" : ""} ${examState.answers[id] ? "done-ans" : ""}"
-              onclick="examState.currentIndex=${i};render();">${i + 1}</button>
-          `).join("")}
+          ${ids.map((id, i) => {
+            const flg = examState.flaggedIds.includes(id);
+            return `
+              <button class="sheet-item ${i === examState.currentIndex ? "current" : ""} ${examState.answers[id] ? "done-ans" : ""} ${flg ? "flagged" : ""}"
+                onclick="examState.currentIndex=${i};render();">${i + 1}${flg ? "🚩" : ""}</button>`;
+          }).join("")}
         </div>
       </div>`;
   }
@@ -2020,43 +2288,72 @@ function renderExamView() {
     if (examState.answers[id] === q.ans) right++;
     else wrongIds.push(id);
   });
+  const flaggedSet = new Set(examState.flaggedIds || []);
   const acc = Math.round((right / ids.length) * 100);
-  const mm = String(Math.floor(examState.elapsedSec / 60)).padStart(2, "0");
-  const ss = String(examState.elapsedSec % 60).padStart(2, "0");
-  const listIds = examState.resultFilter === "wrong" ? wrongIds : ids;
+  const listIds = examState.resultFilter === "wrong"
+    ? wrongIds
+    : examState.resultFilter === "flagged"
+      ? ids.filter(id => flaggedSet.has(id))
+      : ids;
+  const histRec = examState.viewingHistoryId ? (state.examHistory || []).find(h => h.id === examState.viewingHistoryId) : null;
 
   return `
     <div class="card">
       <div class="progress-header">
-        <h2 style="margin:0">📊 考试成绩单</h2>
+        <div>
+          <h2 style="margin:0">📊 考试成绩单</h2>
+          ${histRec ? `<div style="font-size:12.5px;color:var(--muted);margin-top:2px;">考试时间：${new Date(histRec.timestamp).toLocaleString()}</div>` : ""}
+        </div>
         <div class="btn-group">
           ${wrongIds.length > 0 ? `<button class="soft-danger" onclick="addExamWrongsToBook()">一键将本次 ${wrongIds.length} 道错题加入错题本</button>` : ""}
-          <button class="primary" onclick="examState.phase='setup';render();">再来一套</button>
+          <button onclick="examState.phase='setup';render();">← 返回考试首页</button>
+          <button class="primary" onclick="examState.phase='setup';startExam();">再来一套</button>
         </div>
       </div>
       <div class="stat-grid">
         <div class="stat-box"><div class="stat-val">${acc}%</div><div class="stat-lbl">正确率</div></div>
         <div class="stat-box"><div class="stat-val" style="color:var(--success)">${right}</div><div class="stat-lbl">答对题数</div></div>
         <div class="stat-box"><div class="stat-val" style="color:var(--danger)">${wrongIds.length}</div><div class="stat-lbl">答错/未答题数</div></div>
-        <div class="stat-box"><div class="stat-val" style="color:var(--text)">${mm}:${ss}</div><div class="stat-lbl">考试用时</div></div>
+        <div class="stat-box"><div class="stat-val" style="color:var(--text)">${formatDuration(examState.elapsedSec)}</div><div class="stat-lbl">考试用时</div></div>
       </div>
       <div class="btn-group" style="margin-top:8px;">
         <button class="${examState.resultFilter === 'all' ? 'soft-primary' : ''}" onclick="examState.resultFilter='all';render();">全部题目 (${ids.length})</button>
         <button class="${examState.resultFilter === 'wrong' ? 'soft-danger' : ''}" onclick="examState.resultFilter='wrong';render();">仅看错题与未答 (${wrongIds.length})</button>
+        <button class="${examState.resultFilter === 'flagged' ? 'soft-warn' : ''}" onclick="examState.resultFilter='flagged';render();">🚩 仅看存疑题 (${flaggedSet.size})</button>
       </div>
     </div>
 
-    ${listIds.length === 0 ? `<div class="card" style="text-align:center;">🎉 全部答对，没有错题！</div>` : listIds.map(id => {
+    <div class="card">
+      <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;">
+        <strong>全卷题号总览面板（点击题号直达对应题目）</strong>
+        <span style="font-size:12px;color:var(--muted);">🟢 答对 · 🔴 答错/未答 · 🚩 存疑回顾</span>
+      </div>
+      <div class="grid-sheet">
+        ${ids.map((id, i) => {
+          const isOk = examState.answers[id] === MC_MAP[id].ans;
+          const flg = flaggedSet.has(id);
+          return `<button class="sheet-item ${isOk ? "done-ok" : "done-err"} ${flg ? "flagged" : ""}" title="第 ${i + 1} 题（原题 #${id}）" onclick="jumpToExamResultQuestion(${id})">${i + 1}${flg ? "🚩" : ""}</button>`;
+        }).join("")}
+      </div>
+    </div>
+
+    ${listIds.length === 0 ? `<div class="card" style="text-align:center;">🎉 当前筛选条件下没有题目！</div>` : listIds.map(id => {
       const q = MC_MAP[id];
+      const examIdx = ids.indexOf(id);
       const userAns = examState.answers[id];
       const isOk = userAns === q.ans;
       const inWB = isInWrongBook(id);
       const fam = isFamiliar(id);
+      const flg = flaggedSet.has(id);
       return `
-        <div class="list-item" style="border-left:4px solid ${isOk ? "var(--success)" : "var(--danger)"}">
+        <div id="exam-q-${id}" class="list-item" style="border-left:4px solid ${isOk ? "var(--success)" : "var(--danger)"}">
           <div class="q-meta">
-            <span class="q-tag">原题号 #${q.id} · ${isOk ? "✅ 正确" : "❌ 错误"}</span>
             <div class="btn-group">
+              <span class="q-tag">第 ${examIdx + 1} 题（原题号 #${q.id}） · ${isOk ? "✅ 正确" : "❌ 错误"}</span>
+              ${renderMasteryBadge(id)}
+            </div>
+            <div class="btn-group">
+              <button class="${flg ? 'soft-warn' : ''}" onclick="toggleExamFlag(${id})">${flg ? "🚩 已存疑" : "🏳️ 存疑"}</button>
               <button class="${inWB ? 'soft-danger' : ''}" onclick="toggleWrongBook(${id})">${inWB ? "★ 移出错题本" : "+ 加入错题本"}</button>
               <button class="${fam ? 'soft-warn' : ''}" onclick="${fam ? `restoreFamiliar(${id})` : `markFamiliarAndSkip(${id},'exam')`}">
                 ${fam ? "✓ 已熟悉（点击恢复）" : "⭐ 标记已熟悉"}
@@ -2076,6 +2373,42 @@ function renderExamView() {
   `;
 }
 
+function toggleExamFlag(qid) {
+  const idx = examState.flaggedIds.indexOf(qid);
+  if (idx >= 0) examState.flaggedIds.splice(idx, 1);
+  else examState.flaggedIds.push(qid);
+
+  if (examState.phase === "result" && examState.viewingHistoryId) {
+    const rec = (state.examHistory || []).find(h => h.id === examState.viewingHistoryId);
+    if (rec) {
+      rec.flaggedIds = examState.flaggedIds.slice();
+      saveState();
+    }
+  }
+  render();
+}
+
+function jumpToExamResultQuestion(qid) {
+  if (examState.resultFilter !== "all") {
+    const q = MC_MAP[qid];
+    const isOk = examState.answers[qid] === q.ans;
+    const isFlagged = examState.flaggedIds.includes(qid);
+    if ((examState.resultFilter === "wrong" && isOk) || (examState.resultFilter === "flagged" && !isFlagged)) {
+      examState.resultFilter = "all";
+      render();
+    }
+  }
+  setTimeout(() => {
+    const el = document.getElementById(`exam-q-${qid}`);
+    if (el) {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+      el.classList.remove("flash-target");
+      void el.offsetWidth;
+      el.classList.add("flash-target");
+    }
+  }, 30);
+}
+
 function startExam() {
   clearInterval(examState.timerId);
   const allIds = MC_QUESTIONS.map(q => q.id);
@@ -2084,17 +2417,15 @@ function startExam() {
   examState.questionIds = picked;
   examState.currentIndex = 0;
   examState.answers = {};
+  examState.flaggedIds = [];
+  examState.viewingHistoryId = null;
   examState.elapsedSec = 0;
   examState.resultFilter = "all";
   examState.phase = "running";
   examState.timerId = setInterval(() => {
     examState.elapsedSec++;
     const clock = document.getElementById("examClock");
-    if (clock) {
-      const mm = String(Math.floor(examState.elapsedSec / 60)).padStart(2, "0");
-      const ss = String(examState.elapsedSec % 60).padStart(2, "0");
-      clock.textContent = `${mm}:${ss}`;
-    }
+    if (clock) clock.textContent = formatDuration(examState.elapsedSec);
   }, 1000);
   render();
 }
@@ -2112,20 +2443,87 @@ function submitExam() {
   }
   clearInterval(examState.timerId);
   const wrongIds = [];
+  let correctCount = 0;
   examState.questionIds.forEach(id => {
     const q = MC_MAP[id];
-    if (examState.answers[id] !== q.ans) {
+    const isOk = examState.answers[id] === q.ans;
+    recordQuestionAttempt(id, isOk);
+    if (isOk) {
+      correctCount++;
+    } else {
       wrongIds.push(id);
-      state.wrongCounts[id] = (state.wrongCounts[id] || 0) + 1;
       if (state.settings.autoAddWrong) addToWrongBook(id, true, true);
     }
   });
+
+  const examRecord = {
+    id: `exam_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    timestamp: Date.now(),
+    totalCount: total,
+    correctCount,
+    wrongCount: wrongIds.length,
+    accuracy: Math.round((correctCount / total) * 100),
+    elapsedSec: examState.elapsedSec,
+    questionIds: examState.questionIds.slice(),
+    answers: { ...examState.answers },
+    flaggedIds: examState.flaggedIds.slice(),
+    wrongIds: wrongIds.slice()
+  };
+  state.examHistory = [examRecord, ...(state.examHistory || [])].slice(0, 100);
+  examState.viewingHistoryId = examRecord.id;
   saveState();
+
   examState.phase = "result";
   render();
   if (wrongIds.length > 0 && hasActiveAiKey()) {
     generateExamExplanationsQueue(wrongIds);
   }
+}
+
+function openExamHistory(historyId, focusQid = null) {
+  const rec = (state.examHistory || []).find(h => h.id === historyId);
+  if (!rec) return;
+  clearInterval(examState.timerId);
+  examState.phase = "result";
+  examState.questionIds = (rec.questionIds || []).slice();
+  examState.answers = { ...(rec.answers || {}) };
+  examState.flaggedIds = (rec.flaggedIds || []).slice();
+  examState.elapsedSec = rec.elapsedSec || 0;
+  examState.viewingHistoryId = rec.id;
+  examState.resultFilter = "all";
+  render();
+  if (focusQid) {
+    jumpToExamResultQuestion(focusQid);
+  }
+}
+
+function deleteExamHistory(historyId) {
+  if (!confirm("确定删除这条考试记录吗？")) return;
+  state.examHistory = (state.examHistory || []).filter(h => h.id !== historyId);
+  saveState();
+  render();
+}
+
+function clearExamHistory() {
+  if (!confirm("确定清空所有历次考试记录吗？")) return;
+  state.examHistory = [];
+  saveState();
+  render();
+}
+
+function addAllHistoryWrongsToBook() {
+  let added = 0;
+  for (const rec of (state.examHistory || [])) {
+    for (const id of (rec.wrongIds || [])) {
+      if (!isInWrongBook(id)) {
+        addToWrongBook(id, true, true);
+        added++;
+      }
+    }
+  }
+  saveState();
+  showToast(added > 0 ? `已将历次考试中的 ${added} 道错题加入错题本` : "历次考试错题均已在错题本中");
+  render();
 }
 
 function abortExam() {
@@ -2167,13 +2565,25 @@ function renderWrongBookView() {
     return header + `<div class="card" style="text-align:center;padding:36px;">错题本为空，继续保持！</div>`;
   }
 
-  const sorted = state.wrongBookIds.slice().sort((a, b) => a - b);
-  return header + sorted.map(id => {
+  const sorted = wrongListSort === "seq"
+    ? state.wrongBookIds.slice().sort((a, b) => a - b)
+    : sortWrongIdsByFreq(state.wrongBookIds);
+  return header + `
+    <div class="card" style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;padding:12px 16px;">
+      <span style="font-size:13px;color:var(--muted);">当前列表排序：</span>
+      <div class="btn-group">
+        <button class="${wrongListSort === 'freq' ? 'soft-danger' : ''}" onclick="wrongListSort='freq';render();">🔥 按错次从高到低</button>
+        <button class="${wrongListSort === 'seq' ? 'soft-primary' : ''}" onclick="wrongListSort='seq';render();">按原题号排序</button>
+      </div>
+    </div>` + sorted.map(id => {
     const q = MC_MAP[id];
     return `
       <div class="list-item">
         <div class="q-meta">
-          <span class="q-tag">原题号 #${q.id} · 错题次数 ${state.wrongCounts[id] || 1}</span>
+          <div class="btn-group">
+            <span class="q-tag">原题号 #${q.id}</span>
+            ${renderMasteryBadge(id)}
+          </div>
           <div class="btn-group">
             <button class="soft-warn" onclick="markFamiliarAndSkip(${id}, 'wrongList')">⭐ 标记已熟悉</button>
             <button class="soft-danger" onclick="removeFromWrongBook(${id});render();">移出错题本</button>
@@ -2223,7 +2633,10 @@ function renderFamiliarView() {
         return `
           <div class="list-item">
             <div class="q-meta">
-              <span class="q-tag">原题号 #${q.id}</span>
+              <div class="btn-group">
+                <span class="q-tag">原题号 #${q.id}</span>
+                ${renderMasteryBadge(id)}
+              </div>
               <button class="soft-primary" onclick="restoreFamiliar(${id})">↩ 恢复刷题</button>
             </div>
             <div style="font-weight:600;margin-bottom:6px;">${escapeHtml(q.q)}</div>
@@ -2351,6 +2764,95 @@ function saveSaNote(id, val) {
   saveState();
 }
 
+// ==================== SEARCH VIEW ====================
+function renderSearchView() {
+  const kw = searchQuery.trim().toLowerCase().replace(/^#/, "");
+  const isNum = /^\d+$/.test(kw);
+
+  const mcMatches = MC_QUESTIONS.filter(q => {
+    const st = getQStat(q.id);
+    if (searchFilter === "wrong" && st.wrongs === 0) return false;
+    if (searchFilter === "undone" && st.attempts > 0) return false;
+    if (!kw) return searchFilter !== "all";
+    if (isNum && String(q.id) === kw) return true;
+    const hay = `${q.id} ${q.q} ${q.options.A} ${q.options.B} ${q.options.C} ${q.options.D}`.toLowerCase();
+    return hay.includes(kw);
+  });
+
+  const saMatches = kw ? SA_QUESTIONS.filter(sa => {
+    if (searchFilter !== "all") return false;
+    const hay = `${sa.id} ${sa.question} ${sa.versions.concise.keywords} ${sa.versions.textbook.keywords}`.toLowerCase();
+    return hay.includes(kw);
+  }) : [];
+
+  const shownMc = mcMatches.slice(0, 50);
+
+  return `
+    <div class="card">
+      <div class="progress-header">
+        <div>
+          <h2 style="margin:0;font-size:18px;">🔍 全局题库搜索</h2>
+          <div style="font-size:13px;color:var(--muted);margin-top:2px;">支持搜原题号（如 120）或任意关键词，查看答案、熟练度统计与教材 AI 解析</div>
+        </div>
+        <div class="btn-group">
+          <input class="search-input" type="text" placeholder="输入题号或关键词..." value="${escapeHtml(searchQuery)}" oninput="searchQuery=this.value;render();">
+          ${searchQuery ? `<button onclick="searchQuery='';render();">清空</button>` : ""}
+        </div>
+      </div>
+      <div class="btn-group" style="margin-top:8px;">
+        <button class="${searchFilter === 'all' ? 'soft-primary' : ''}" onclick="searchFilter='all';render();">全部题目</button>
+        <button class="${searchFilter === 'wrong' ? 'soft-danger' : ''}" onclick="searchFilter='wrong';render();">仅看我错过的题</button>
+        <button class="${searchFilter === 'undone' ? 'soft-warn' : ''}" onclick="searchFilter='undone';render();">仅看从未做过的题</button>
+      </div>
+    </div>
+
+    ${saMatches.map(sa => `
+      <div class="list-item" style="border-left:4px solid var(--purple);">
+        <div class="q-meta">
+          <span class="q-tag">简答题 #${sa.id}</span>
+          <button class="soft-purple" onclick="switchTab('short')">前往简答题背诵 →</button>
+        </div>
+        <div style="font-weight:700;margin-bottom:6px;">${sa.id}. ${escapeHtml(sa.question)}</div>
+        <div style="font-size:13px;color:var(--muted);">${escapeHtml(sa.versions.concise.keywords)}</div>
+      </div>
+    `).join("")}
+
+    ${(!kw && searchFilter === "all")
+      ? `<div class="card" style="text-align:center;color:var(--muted);padding:32px;">请输入题号或关键词，或点击上方筛选查看错过的题 / 未做过的题。</div>`
+      : shownMc.length === 0 && saMatches.length === 0
+        ? `<div class="card" style="text-align:center;color:var(--muted);padding:32px;">未找到匹配的题目。</div>`
+        : `
+          <div style="font-size:13px;color:var(--muted);margin:0 0 10px 4px;">
+            共匹配到 <strong>${mcMatches.length}</strong> 道单选题${mcMatches.length > 50 ? "（当前展示前 50 题，请输入更精确的关键词）" : ""}
+          </div>
+          ${shownMc.map(q => {
+            const inWB = isInWrongBook(q.id);
+            const fam = isFamiliar(q.id);
+            return `
+              <div class="list-item">
+                <div class="q-meta">
+                  <div class="btn-group">
+                    <span class="q-tag">原题号 #${q.id}</span>
+                    ${renderMasteryBadge(q.id)}
+                  </div>
+                  <div class="btn-group">
+                    <button class="${inWB ? 'soft-danger' : ''}" onclick="toggleWrongBook(${q.id})">${inWB ? "★ 移出错题本" : "+ 加入错题本"}</button>
+                    <button class="${fam ? 'soft-warn' : ''}" onclick="${fam ? `restoreFamiliar(${q.id})` : `markFamiliarAndSkip(${q.id}, 'search')`}">
+                      ${fam ? "✓ 已熟悉（点击恢复）" : "⭐ 标记已熟悉"}
+                    </button>
+                  </div>
+                </div>
+                <div style="font-weight:600;margin-bottom:8px;">${escapeHtml(q.q)}</div>
+                <div style="font-size:13.5px;">
+                  ${["A","B","C","D"].map(k => `<div style="${k===q.ans ? 'color:var(--success);font-weight:700;' : 'color:var(--muted);'}">${k}、${escapeHtml(q.options[k])}</div>`).join("")}
+                </div>
+                ${renderExplanationSection(q.id)}
+              </div>`;
+          }).join("")}
+        `}
+  `;
+}
+
 // ==================== BACKUP ====================
 function exportBackup() {
   const blob = new Blob([JSON.stringify(state, null, 2)], { type: "application/json" });
@@ -2369,7 +2871,7 @@ function importBackup(evt) {
   reader.onload = () => {
     try {
       const parsed = JSON.parse(reader.result);
-      state = { ...structuredClone(DEFAULT_STATE), ...parsed };
+      state = reconcileQStats({ ...structuredClone(DEFAULT_STATE), ...parsed });
       saveState();
       syncSettingsUI();
       showToast("备份导入成功！");
@@ -2393,6 +2895,7 @@ function render() {
   else if (activeTab === "wrong") app.innerHTML = renderWrongBookView();
   else if (activeTab === "familiar") app.innerHTML = renderFamiliarView();
   else if (activeTab === "short") app.innerHTML = renderShortAnswerView();
+  else if (activeTab === "search") app.innerHTML = renderSearchView();
 }
 
 document.getElementById("chkShuffleOpts").addEventListener("change", e => {
@@ -2460,6 +2963,8 @@ document.addEventListener("keydown", e => {
     if (key in keyMap) {
       const opts = getDisplayOptions("exam", q);
       answerExam(qid, opts[keyMap[key]].origKey);
+    } else if (key === "M") {
+      toggleExamFlag(qid);
     } else if (e.key === "ArrowLeft" && examState.currentIndex > 0) {
       examState.currentIndex--;
       render();
