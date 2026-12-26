@@ -554,11 +554,73 @@
     gap: 10px;
   }
   .toast.show { display: inline-flex; }
+  .settings-toggle { display: none; }
+  @media (max-width: 900px) {
+    .topbar { padding: 6px 10px; }
+    .topbar-inner, .brand-row { gap: 4px; }
+    .brand { font-size: 16px; }
+    .brand-sub, .shortcut-tip { display: none; }
+    .settings-toggle { display: block; }
+    .settings-toggle[aria-expanded="true"] { background: var(--primary-soft); color: var(--primary); }
+    .settings-toggle[aria-expanded="false"] + .settings-bar { display: none; }
+    .settings-bar {
+      width: 100%;
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      padding: 6px 0;
+      max-height: 50vh;
+      max-height: 50dvh;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+    }
+    .settings-bar .toggle-label { grid-column: 1 / -1; min-height: 40px; }
+    .nav-tabs {
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      gap: 4px;
+      scrollbar-width: thin;
+    }
+    .nav-tab { flex: none; padding: 6px 12px; white-space: nowrap; }
+    .container { margin: 10px auto 24px; padding: 0 10px; }
+    .container, .modal-box, .toast { overflow-wrap: anywhere; }
+    button { min-height: 42px; padding: 8px 10px; }
+    .btn-group, .progress-header, .q-meta { gap: 6px; }
+    .card, .list-item, .feedback-box, .analysis-panel { padding: 12px; }
+    .progress-header, .progress-bar-wrap, .q-meta, .q-stem { margin-bottom: 10px; }
+    .options-list { gap: 8px; }
+    .option-btn { padding: 10px; gap: 8px; }
+    .option-btn.correct:disabled, .option-btn.wrong:disabled { opacity: 1; }
+    .action-row { gap: 4px; margin-top: 12px; padding-top: 10px; }
+    .action-row button { padding-inline: 6px; }
+    .grid-sheet { grid-template-columns: repeat(auto-fill, minmax(44px, 1fr)); }
+    .search-input, .form-input, .sa-note-area { min-width: 0; font-size: 16px; }
+    .search-input { flex: 1 1 140px; }
+    .modal-backdrop { padding: 10px; }
+    .modal-box {
+      max-height: 100%;
+      padding: 14px;
+      overscroll-behavior: contain;
+    }
+    .modal-head { gap: 8px; }
+    .modal-head button { flex: none; min-width: 42px; }
+    .form-label { flex-wrap: wrap; gap: 6px; }
+    .toast {
+      width: max-content;
+      max-width: calc(100% - 24px);
+      bottom: calc(12px + env(safe-area-inset-bottom));
+      border-radius: 14px;
+    }
+    .toast button { flex: none; }
+  }
   @media (max-width: 640px) {
-    .card { padding: 14px; }
     .q-stem { font-size: 16px; }
-    .option-btn { padding: 11px 12px; font-size: 14px; }
-    .nav-tab { padding: 6px 10px; font-size: 13px; }
+    .progress-header > .btn-group, .q-meta > .btn-group { width: 100%; }
+    .progress-header > .btn-group > button, .q-meta > .btn-group > button { flex: 1 0 auto; max-width: 100%; }
+    .stat-grid, .count-pills { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+    .stat-box { padding: 10px 4px; }
+  }
+  @media (max-width: 900px) and (max-height: 500px) {
+    .topbar { position: static; }
   }
 </style>
 </head>
@@ -571,7 +633,9 @@
         📘 原理题库刷题系统
         <span class="brand-sub">441单选 + 8简答 · 教材AI解析</span>
       </div>
-      <div class="settings-bar">
+      <button class="settings-toggle" aria-controls="settingsBar" aria-expanded="false"
+              onclick="this.setAttribute('aria-expanded', this.getAttribute('aria-expanded') !== 'true')">⚙ 设置</button>
+      <div class="settings-bar" id="settingsBar">
         <label class="toggle-label" title="打乱每题的 A/B/C/D 选项顺序，防止只记选项字母">
           <input type="checkbox" id="chkShuffleOpts"> 选项乱序
         </label>
@@ -608,7 +672,7 @@
     </p>
     <div class="provider-tabs" id="aiProviderTabs"></div>
     <div id="aiFormBody"></div>
-    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-top:16px;padding-top:12px;border-top:1px solid var(--border);">
+    <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-top:16px;padding-top:12px;border-top:1px solid var(--border);">
       <button class="soft-purple" id="btnTestAi" onclick="testAiConnection()">⚡ 测试连接</button>
       <div class="btn-group">
         <button onclick="closeModal('aiModal')">取消</button>
@@ -1862,7 +1926,12 @@ function switchTab(tabId) {
   clearTimeout(autoNextTimer);
   activeTab = tabId;
   showGrid = false;
+  document.querySelector(".settings-toggle").setAttribute("aria-expanded", "false");
   render();
+  if (mobileLayout.matches) {
+    window.scrollTo(0, 0);
+    document.querySelector("#navTabs .active").scrollIntoView({ block: "nearest", inline: "center" });
+  }
 }
 
 function syncSettingsUI() {
@@ -2004,7 +2073,7 @@ function renderPracticeView(mode) {
           </span>
         </div>
         <div class="btn-group">
-          <button onclick="showGrid=!showGrid;render();">${showGrid ? "隐藏题卡" : "题号面板"}</button>
+          <button onclick="togglePracticeGrid()">${showGrid ? "隐藏题卡" : "题号面板"}</button>
           ${headerControls}
         </div>
       </div>
@@ -2025,7 +2094,7 @@ function renderPracticeView(mode) {
         </div>
       </div>
 
-      <div class="q-stem">${escapeHtml(q.q)}</div>
+      <div class="q-stem" data-qid="${qid}">${escapeHtml(q.q)}</div>
 
       <div class="options-list">
         ${opts.map(o => {
@@ -2082,6 +2151,14 @@ function redoPracticeQuestion(mode, qid) {
   delete progress.records[qid];
   saveLocalOnly();
   render();
+}
+
+function togglePracticeGrid() {
+  showGrid = !showGrid;
+  render();
+  if (showGrid && mobileLayout.matches) {
+    document.querySelector(".grid-sheet .current")?.scrollIntoView({ block: "center" });
+  }
 }
 
 function jumpFirstUndone(mode) {
@@ -2258,7 +2335,7 @@ function renderExamView() {
           </div>
         </div>
 
-        <div class="q-stem">${escapeHtml(q.q)}</div>
+        <div class="q-stem" data-qid="${qid}">${escapeHtml(q.q)}</div>
 
         <div class="options-list">
           ${opts.map(o => `
@@ -2618,6 +2695,28 @@ function clearWrongBook() {
 
 // ==================== FAMILIAR VIEW ====================
 function renderFamiliarView() {
+  return `
+    <div class="card">
+      <div class="progress-header">
+        <div>
+          <strong>已熟悉题目管理（${state.familiarIds.length} 题）</strong>
+          <div style="font-size:13px;color:var(--muted);">已熟悉的题目在“顺序刷题”和“乱序刷题”中会自动跳过，在“考试模式”中仍会正常参与随机抽题。</div>
+        </div>
+        <div class="btn-group">
+          <input class="search-input" type="text" placeholder="搜索题号或关键词..." value="${escapeHtml(famSearch)}" oninput="updateFamiliarSearch(this.value)">
+          ${state.familiarIds.length > 0 ? `<button class="soft-danger" onclick="restoreAllFamiliar()">全部恢复刷题</button>` : ""}
+        </div>
+      </div>
+      <div id="familiarResults">${renderFamiliarResults()}</div>
+    </div>`;
+}
+
+function updateFamiliarSearch(value) {
+  famSearch = value;
+  document.getElementById("familiarResults").innerHTML = renderFamiliarResults();
+}
+
+function renderFamiliarResults() {
   const sorted = state.familiarIds.slice().sort((a, b) => a - b);
   const filtered = sorted.filter(id => {
     if (!famSearch.trim()) return true;
@@ -2627,18 +2726,7 @@ function renderFamiliarView() {
   });
 
   return `
-    <div class="card">
-      <div class="progress-header">
-        <div>
-          <strong>已熟悉题目管理（${sorted.length} 题）</strong>
-          <div style="font-size:13px;color:var(--muted);">已熟悉的题目在“顺序刷题”和“乱序刷题”中会自动跳过，在“考试模式”中仍会正常参与随机抽题。</div>
-        </div>
-        <div class="btn-group">
-          <input class="search-input" type="text" placeholder="搜索题号或关键词..." value="${escapeHtml(famSearch)}" oninput="famSearch=this.value;render();">
-          ${sorted.length > 0 ? `<button class="soft-danger" onclick="restoreAllFamiliar()">全部恢复刷题</button>` : ""}
-        </div>
-      </div>
-      ${filtered.length === 0 ? `<p style="text-align:center;color:var(--muted);padding:24px 0;">暂无符合条件的已熟悉题目</p>` : filtered.map(id => {
+    ${filtered.length === 0 ? `<p style="text-align:center;color:var(--muted);padding:24px 0;">暂无符合条件的已熟悉题目</p>` : filtered.map(id => {
         const q = MC_MAP[id];
         return `
           <div class="list-item">
@@ -2653,7 +2741,7 @@ function renderFamiliarView() {
             <div style="font-size:13.5px;color:var(--success);font-weight:600;">正确答案：${q.ans}、${escapeHtml(q.options[q.ans])}</div>
           </div>`;
       }).join("")}
-    </div>`;
+  `;
 }
 
 function restoreAllFamiliar() {
@@ -2793,7 +2881,7 @@ function renderTopicDrillView() {
         </div>
       </div>
 
-      <div class="q-stem">${escapeHtml(q.q)}</div>
+      <div class="q-stem" data-qid="${qid}">${escapeHtml(q.q)}</div>
 
       <div class="options-list">
         ${opts.map(o => {
@@ -2994,7 +3082,7 @@ function renderShortAnswerView() {
             <div style="font-size:16px;font-weight:700;margin-bottom:10px;">${sa.id}. ${escapeHtml(sa.question)}</div>
 
             ${saVersionMode === "both"
-              ? `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px;">
+              ? `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(300px,100%),1fr));gap:12px;">
                   ${renderSaVersionBlock(sa, "concise", true)}
                   ${renderSaVersionBlock(sa, "textbook", true)}
                 </div>`
@@ -3025,6 +3113,35 @@ function saveSaNote(id, val) {
 
 // ==================== SEARCH VIEW ====================
 function renderSearchView() {
+  return `
+    <div class="card">
+      <div class="progress-header">
+        <div>
+          <h2 style="margin:0;font-size:18px;">🔍 全局题库搜索</h2>
+          <div style="font-size:13px;color:var(--muted);margin-top:2px;">支持搜原题号（如 120）或任意关键词，查看答案、熟练度统计与教材 AI 解析</div>
+        </div>
+        <div class="btn-group">
+          <input class="search-input" type="text" placeholder="输入题号或关键词..." value="${escapeHtml(searchQuery)}" oninput="updateSearch(this.value)">
+          <button id="clearSearch" ${searchQuery ? "" : "hidden"} onclick="searchQuery='';render();">清空</button>
+        </div>
+      </div>
+      <div class="btn-group" style="margin-top:8px;">
+        <button class="${searchFilter === 'all' ? 'soft-primary' : ''}" onclick="searchFilter='all';render();">全部题目</button>
+        <button class="${searchFilter === 'wrong' ? 'soft-danger' : ''}" onclick="searchFilter='wrong';render();">仅看我错过的题</button>
+        <button class="${searchFilter === 'undone' ? 'soft-warn' : ''}" onclick="searchFilter='undone';render();">仅看从未做过的题</button>
+      </div>
+    </div>
+
+    <div id="searchResults">${renderSearchResults()}</div>`;
+}
+
+function updateSearch(value) {
+  searchQuery = value;
+  document.getElementById("clearSearch").hidden = !value;
+  document.getElementById("searchResults").innerHTML = renderSearchResults();
+}
+
+function renderSearchResults() {
   const kw = searchQuery.trim().toLowerCase().replace(/^#/, "");
   const isNum = /^\d+$/.test(kw);
 
@@ -3047,24 +3164,6 @@ function renderSearchView() {
   const shownMc = mcMatches.slice(0, 50);
 
   return `
-    <div class="card">
-      <div class="progress-header">
-        <div>
-          <h2 style="margin:0;font-size:18px;">🔍 全局题库搜索</h2>
-          <div style="font-size:13px;color:var(--muted);margin-top:2px;">支持搜原题号（如 120）或任意关键词，查看答案、熟练度统计与教材 AI 解析</div>
-        </div>
-        <div class="btn-group">
-          <input class="search-input" type="text" placeholder="输入题号或关键词..." value="${escapeHtml(searchQuery)}" oninput="searchQuery=this.value;render();">
-          ${searchQuery ? `<button onclick="searchQuery='';render();">清空</button>` : ""}
-        </div>
-      </div>
-      <div class="btn-group" style="margin-top:8px;">
-        <button class="${searchFilter === 'all' ? 'soft-primary' : ''}" onclick="searchFilter='all';render();">全部题目</button>
-        <button class="${searchFilter === 'wrong' ? 'soft-danger' : ''}" onclick="searchFilter='wrong';render();">仅看我错过的题</button>
-        <button class="${searchFilter === 'undone' ? 'soft-warn' : ''}" onclick="searchFilter='undone';render();">仅看从未做过的题</button>
-      </div>
-    </div>
-
     ${saMatches.map(sa => `
       <div class="list-item" style="border-left:4px solid var(--purple);">
         <div class="q-meta">
@@ -3144,7 +3243,10 @@ function importBackup(evt) {
 }
 
 // ==================== MAIN RENDER & EVENTS ====================
+const mobileLayout = window.matchMedia("(max-width: 900px)");
+
 function render() {
+  const previousQid = document.querySelector(".q-stem")?.dataset.qid;
   renderTabs();
   updateTopButtons();
   const app = document.getElementById("app");
@@ -3156,6 +3258,11 @@ function render() {
   else if (activeTab === "mctopics") app.innerHTML = renderMcTopicsView();
   else if (activeTab === "short") app.innerHTML = renderShortAnswerView();
   else if (activeTab === "search") app.innerHTML = renderSearchView();
+
+  // 切题时回到题干，作答、标记或更新解析时保留阅读位置。
+  if (mobileLayout.matches && previousQid !== app.querySelector(".q-stem")?.dataset.qid) {
+    window.scrollTo(0, 0);
+  }
 }
 
 document.getElementById("chkShuffleOpts").addEventListener("change", e => {
